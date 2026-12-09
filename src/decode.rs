@@ -13,7 +13,7 @@ use rustc_hash::FxHashMap;
 use crate::datafile::{Batch, Record, TableBlob, batches, for_each_in_batch};
 use crate::schema::{AttrDef, FastDefault, Schema, TableDef};
 
-mod ty {
+pub(crate) mod ty {
     pub const INT8: u8 = 1;
     pub const INT16: u8 = 2;
     pub const INT32: u8 = 3;
@@ -50,12 +50,12 @@ pub struct Ctx<'s> {
     pub icon_table: Option<i16>,
 }
 
-fn is_seq(t: u8) -> bool {
+pub(crate) fn is_seq(t: u8) -> bool {
     matches!(t, ty::SEQ | ty::SEQ16 | ty::PROP_SEQ | ty::PROP_FIELD | ty::SEQ_EX)
 }
 
 /// True when `format_raw` renders this attribute as a plain integer.
-fn formats_as_int(t: u8, size: u16) -> bool {
+pub(crate) fn formats_as_int(t: u8, size: u16) -> bool {
     match t {
         ty::INT8 | ty::INT16 | ty::INT32 | ty::INT64 => true,
         ty::FLOAT32 | ty::BOOL | ty::STR | ty::ASSET | ty::REF | ty::TREF | ty::SUB | ty::VECTOR16
@@ -65,7 +65,7 @@ fn formats_as_int(t: u8, size: u16) -> bool {
     }
 }
 
-fn normalize_default(d: &str) -> &str {
+pub(crate) fn normalize_default(d: &str) -> &str {
     match d {
         "true" => "y",
         "false" => "n",
@@ -172,7 +172,7 @@ impl Ctx<'_> {
     }
 }
 
-fn le_int(b: &[u8]) -> i64 {
+pub(crate) fn le_int(b: &[u8]) -> i64 {
     match b.len() {
         1 => b[0] as i8 as i64,
         2 => i16::from_le_bytes([b[0], b[1]]) as i64,
@@ -182,7 +182,7 @@ fn le_int(b: &[u8]) -> i64 {
     }
 }
 
-fn le_uint(b: &[u8]) -> u64 {
+pub(crate) fn le_uint(b: &[u8]) -> u64 {
     b.iter().rev().fold(0u64, |a, &x| (a << 8) | x as u64)
 }
 
@@ -203,7 +203,7 @@ fn hex(b: &[u8]) -> String {
     })
 }
 
-fn seq_name(a: &AttrDef, idx: u64) -> String {
+pub(crate) fn seq_name(a: &AttrDef, idx: u64) -> String {
     match a.seq.get(idx as usize) {
         Some(Some(n)) => n.clone(),
         _ => idx.to_string(),
@@ -377,24 +377,29 @@ fn format_batch(ctx: &Ctx, def: &TableDef, batch: &Batch) -> Result<(String, u64
     let mut line = String::new();
     let mut n = 0u64;
     for_each_in_batch(batch, |rec| {
-        let el = def.els.get(rec.ty() as usize);
-        let el_name = el.and_then(|e| e.name.as_deref()).unwrap_or("record");
-        let _ = write!(line, "  <{el_name}");
-        if let Some(el) = el {
-            let sub = usize::try_from(rec.subtype()).ok().and_then(|i| el.subs.get(i));
-            if let Some(sub) = sub {
-                line.push_str(" type=\"");
-                xml_escape(sub.name.as_deref().unwrap_or(""), &mut line);
-                line.push('"');
-            }
-            write_attrs(ctx, &el.attrs, &rec, &mut line);
-            if let Some(sub) = sub {
-                write_attrs(ctx, &sub.attrs, &rec, &mut line);
-            }
-        }
-        line.push_str("/>\n");
+        format_record(ctx, def, &rec, &mut line);
         n += 1;
         Ok(())
     })?;
     Ok((line, n))
+}
+
+/// Appends one record as an XML line (`  <record .../>` + newline).
+pub(crate) fn format_record(ctx: &Ctx, def: &TableDef, rec: &Record, line: &mut String) {
+    let el = def.els.get(rec.ty() as usize);
+    let el_name = el.and_then(|e| e.name.as_deref()).unwrap_or("record");
+    let _ = write!(line, "  <{el_name}");
+    if let Some(el) = el {
+        let sub = usize::try_from(rec.subtype()).ok().and_then(|i| el.subs.get(i));
+        if let Some(sub) = sub {
+            line.push_str(" type=\"");
+            xml_escape(sub.name.as_deref().unwrap_or(""), line);
+            line.push('"');
+        }
+        write_attrs(ctx, &el.attrs, rec, line);
+        if let Some(sub) = sub {
+            write_attrs(ctx, &sub.attrs, rec, line);
+        }
+    }
+    line.push_str("/>\n");
 }

@@ -357,11 +357,14 @@ pub fn alias_index<'a>(
     aliases: &'a [(String, u64)],
     table_types: &HashMap<&str, i16>,
 ) -> FxHashMap<(i16, u64), &'a str> {
-    let mut map = FxHashMap::with_capacity_and_hasher(aliases.len(), Default::default());
+    let mut map: FxHashMap<(i16, u64), &'a str> =
+        FxHashMap::with_capacity_and_hasher(aliases.len(), Default::default());
     for (a, k) in aliases {
         if let Some((t, n)) = a.split_once(':') {
             if let Some(&ty) = table_types.get(t) {
-                map.insert((ty, *k), n); // last one wins, as before
+                // Several aliases can name one record: keep the smallest, so the output does
+                // not depend on the alias map's internal order.
+                map.entry((ty, *k)).and_modify(|cur| if n < *cur { *cur = n }).or_insert(n);
             }
         }
     }

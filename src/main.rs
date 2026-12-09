@@ -1,9 +1,15 @@
+// Many small allocations (records, attributes, alias trie): mimalloc is several times faster
+// than the Windows heap here, especially across threads.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod archive;
 mod bxml;
 mod datafile;
 mod decode;
 mod exe;
 mod manifest;
+mod rebuild;
 mod schema;
 
 use std::fs;
@@ -64,7 +70,8 @@ enum Cmd {
         /// Output .dat file
         #[arg(short, long)]
         output: PathBuf,
-        /// Unpacked client exe or schema JSON to take the AES key from
+        /// Unpacked client exe or schema JSON: the AES key, and the table definitions used to
+        /// rebuild .bin files from edited table XML (the datafile64 folder next to datafile64.bin)
         #[arg(short, long)]
         schema: Option<PathBuf>,
         /// AES key (32 hex digits); overrides -s and the manifest
@@ -76,6 +83,29 @@ enum Cmd {
         /// Ignore bnsdat.manifest.json and pack every file with default settings
         #[arg(long)]
         no_manifest: bool,
+        /// Game data file whose aliases local tables refer to (when repacking local64.dat)
+        #[arg(long)]
+        aliases_from: Option<PathBuf>,
+    },
+    /// Rebuild a TADBOSLB table file (datafile64.bin, localfile64.bin) from edited table XML
+    Rebuild {
+        /// Folder of table XML, e.g. the datafile64 folder written by `extract -s`
+        input: PathBuf,
+        /// The original .bin that folder was decoded from (default: "<input>.bin")
+        #[arg(long)]
+        from: Option<PathBuf>,
+        /// Unpacked client exe or schema JSON (the one the XML was decoded with)
+        #[arg(short, long)]
+        schema: PathBuf,
+        /// Output .bin (default: "<input>.rebuilt.bin")
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Game data file whose aliases local tables refer to (when rebuilding localfile64.bin)
+        #[arg(long)]
+        aliases_from: Option<PathBuf>,
+        /// Run every table through the writers even when unchanged (self-test)
+        #[arg(long, hide = true)]
+        force: bool,
     },
     /// Decode LMXBOSLB binary XML: a single file, or every file under a directory
     Xml {
@@ -146,9 +176,35 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Repack { input, output, schema, key, keep_text_xml, no_manifest } => {
-            let schema = schema.map(|p| Schema::load(&p)).transpose()?;
-            repack(&input, &output, schema.as_ref(), key.as_deref(), keep_text_xml, no_manifest)
+        Cmd::Repack { input, output, schema, key, keep_text_xml, no_manifest, aliases_from } => {
+            let mut schema = schema.map(|p| Schema::load(&p)).transpose()?;
+            if let Some(s) = schema.as_mut() {
+                decode::prepare(s);
+            }
+            let opts = RepackOptions { key: key.as_deref(), keep_text_xml, no_manifest, aliases_from };
+            repack(&input, &output, schema.as_ref(), &opts)
+        }
+        Cmd::Rebuild { input, from, schema, output, aliases_from, force } => {
+            let mut schema = Schema::load(&schema)?;
+            decode::prepare(&mut schema);
+            let from = from.unwrap_or_else(|| input.with_extension("bin"));
+            let original = fs::read(&from).with_context(|| format!("reading {}", from.display()))?;
+            let game = aliases_from
+                .map(|p| fs::read(&p).with_context(|| format!("reading {}", p.display())))
+                .transpose()?;
+            let game_df = game.as_deref().map(DataFile::parse).transpose()?;
+            let (bytes, report) = rebuild::rebuild(&rebuild::RebuildInput {
+                original: &original,
+                xml_dir: &input,
+                schema: &schema,
+                game_data: game_df.as_ref(),
+                force,
+            })?;
+            print_rebuild_report(&from, &report, bytes == original);
+            let out = output.unwrap_or_else(|| with_suffix(&input, ".rebuilt.bin"));
+            fs::write(&out, &bytes).with_context(|| format!("writing {}", out.display()))?;
+            eprintln!("wrote {} ({} bytes)", out.display(), bytes.len());
+            Ok(())
         }
         Cmd::Xml { input, output } => xml_cmd(&input, output),
         Cmd::Datafile { input, schema, save_schema, output, aliases_from, table, all_fields, list } => {
@@ -296,18 +352,40 @@ fn archive_name(rel: &Path) -> String {
         .join("\\")
 }
 
+struct RepackOptions<'a> {
+    key: Option<&'a str>,
+    keep_text_xml: bool,
+    no_manifest: bool,
+    aliases_from: Option<PathBuf>,
+}
+
+fn print_rebuild_report(bin: &Path, r: &rebuild::Report, identical: bool) {
+    if identical {
+        eprintln!("{}: no table changes", bin.display());
+    } else {
+        eprintln!(
+            "{}: rebuilt {} table(s) [{}]: {} records changed, {} added, {} removed, {} alias entries updated",
+            bin.display(),
+            r.tables_changed.len(),
+            r.tables_changed.join(", "),
+            r.records_changed,
+            r.records_added,
+            r.records_removed,
+            r.aliases_changed
+        );
+    }
+    if !r.missing_xml.is_empty() {
+        eprintln!("  {} table XML files missing (kept as-is): {:?}", r.missing_xml.len(), &r.missing_xml[..r.missing_xml.len().min(5)]);
+    }
+}
+
 /// Builds a .dat from a directory. With a manifest, entries keep their original flags and
 /// binary XML is re-encoded; files not in the manifest are added compressed + encrypted
 /// (.xml/.x16 as binary XML). Decoded table folders (`datafile64\` next to `datafile64.bin`)
-/// are skipped: tables are repacked from the .bin, not from their XML.
-fn repack(
-    input: &Path,
-    output: &Path,
-    schema: Option<&Schema>,
-    key_arg: Option<&str>,
-    keep_text_xml: bool,
-    no_manifest: bool,
-) -> Result<()> {
+/// are not packed as files: with a schema, the .bin is rebuilt from their XML; without one the
+/// .bin is packed as-is.
+fn repack(input: &Path, output: &Path, schema: Option<&Schema>, ro: &RepackOptions) -> Result<()> {
+    let (key_arg, keep_text_xml, no_manifest) = (ro.key, ro.keep_text_xml, ro.no_manifest);
     let manifest = if no_manifest { None } else { Manifest::load(input)? };
     let (key, key_source) = resolve_key(key_arg, schema, manifest.as_ref())?;
     eprintln!("key {} from {key_source}", archive::key_hex(&key));
@@ -324,6 +402,7 @@ fn repack(
 
     // Collect files, skipping the manifest and decoded-table folders.
     let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut table_dirs: Vec<(PathBuf, PathBuf)> = Vec::new(); // (.bin, folder)
     let mut stack = vec![input.to_path_buf()];
     while let Some(dir) = stack.pop() {
         for entry in fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
@@ -339,7 +418,7 @@ fn repack(
                         })
                         .is_ok_and(|m| &m == datafile::MAGIC);
                 if is_table_dir {
-                    eprintln!("skipping decoded tables {}", rel.display());
+                    table_dirs.push((bin, path.clone()));
                 } else {
                     stack.push(path);
                 }
@@ -353,10 +432,52 @@ fn repack(
     }
     files.sort();
 
+    // Rebuild table files from their decoded XML.
+    let mut rebuilt: std::collections::HashMap<PathBuf, Vec<u8>> = Default::default();
+    if !table_dirs.is_empty() {
+        match schema {
+            None => {
+                for (bin, dir) in &table_dirs {
+                    eprintln!(
+                        "warning: {} not rebuilt from {} (pass -s to apply table edits); packing it as-is",
+                        bin.display(),
+                        dir.display()
+                    );
+                }
+            }
+            Some(schema) => {
+                let game = ro
+                    .aliases_from
+                    .as_ref()
+                    .map(|p| fs::read(p).with_context(|| format!("reading {}", p.display())))
+                    .transpose()?;
+                let game_df = game.as_deref().map(DataFile::parse).transpose()?;
+                for (bin, dir) in &table_dirs {
+                    let original = fs::read(bin).with_context(|| format!("reading {}", bin.display()))?;
+                    let (bytes, report) = rebuild::rebuild(&rebuild::RebuildInput {
+                        original: &original,
+                        xml_dir: dir,
+                        schema,
+                        game_data: game_df.as_ref(),
+                        force: false,
+                    })
+                    .with_context(|| format!("rebuilding {} from {}", bin.display(), dir.display()))?;
+                    print_rebuild_report(bin, &report, bytes == original);
+                    if bytes != original {
+                        rebuilt.insert(bin.clone(), bytes);
+                    }
+                }
+            }
+        }
+    }
+
     let prepared: Vec<Result<(NewEntry, bool, bool)>> = files
         .par_iter()
         .map(|(name, path)| {
-            let mut data = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+            let mut data = match rebuilt.get(path) {
+                Some(b) => b.clone(),
+                None => fs::read(path).with_context(|| format!("reading {}", path.display()))?,
+            };
             let known = by_name.get(&name.to_lowercase()).copied();
             let ext = Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase());
             let wants_binary = match known {
