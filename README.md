@@ -1,4 +1,4 @@
-# bns-dat-extractor
+# bns-dat-tool
 
 Reads and repacks Blade & Soul (BNSR / UE4) client data:
 
